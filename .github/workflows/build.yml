@@ -1,0 +1,717 @@
+name: FireBot Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          cat > settings.gradle <<'FIREBOT_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'FireBot'
+          include ':app'
+          FIREBOT_EOF
+          cat > build.gradle <<'FIREBOT_EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          FIREBOT_EOF
+          cat > gradle.properties <<'FIREBOT_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          FIREBOT_EOF
+          mkdir -p app
+          cat > app/build.gradle <<'FIREBOT_EOF'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'com.firebot.rescue'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.firebot.rescue'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0.0-rebuild'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          // No third-party dependencies on purpose: pure Android SDK + pure Java image analysis.
+          FIREBOT_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FIREBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="FireBot"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".BotAccessibilityService"
+                      android:exported="true"
+                      android:label="FireBot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          FIREBOT_EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'FIREBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:description="@string/accessibility_desc"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100" />
+          FIREBOT_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'FIREBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="accessibility_desc">FireBot only performs touch gestures (swipe/tap) that the app itself requests, to aim the hose in the game. It does not read screen content.</string>
+          </resources>
+          FIREBOT_EOF
+          mkdir -p app/src/main/java/com/firebot/rescue
+          cat > app/src/main/java/com/firebot/rescue/Detector.java <<'FIREBOT_EOF'
+          package com.firebot.rescue;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * Pure-Java target detector (no Android/OpenCV classes) so it can be unit-tested on plain frames.
+           * Designed from the real screen recording (640 px wide capture):
+           *  - FIRE  : a yellow warning triangle with a dark "!" in its middle; the flame sits right below it.
+           *  - CAT   : a cream circle with a teal ring and a dark-navy paw; the orange cat hangs to its left.
+           * The game HUD (hearts/stars) is ignored by skipping the top rows.
+           */
+          public final class Detector {
+
+              public static final class Target {
+                  public final boolean cat;
+                  public final float x, y, size;
+                  Target(boolean cat, float x, float y, float size) {
+                      this.cat = cat; this.x = x; this.y = y; this.size = size;
+                  }
+              }
+
+              private interface Comp { void on(int minX, int minY, int maxX, int maxY, int origCount); }
+
+              private static final int HUD_ROWS = 170;           // at 640 px width
+              private byte[] yel, teal, dil, tmp;
+              private int[] stack, prefix;
+              private int cw, ch;
+
+              private void ensure(int w, int h) {
+                  if (w == cw && h == ch && yel != null) return;
+                  cw = w; ch = h;
+                  yel = new byte[w * h]; teal = new byte[w * h];
+                  dil = new byte[w * h]; tmp = new byte[w * h];
+                  stack = new int[w * h];
+                  prefix = new int[Math.max(w, h) + 2];
+              }
+
+              public List<Target> detect(int[] p, int w, int h) {
+                  ensure(w, h);
+                  final float s = w / 640f;
+                  final int hud = Math.round(HUD_ROWS * s);
+                  final int n = w * h;
+                  for (int i = 0; i < n; i++) {
+                      if (i < hud * w) { yel[i] = 0; teal[i] = 0; continue; }
+                      int c = p[i];
+                      int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                      yel[i] = (r > 225 && g > 165 && g < 230 && b < 100 && r - g < 75) ? (byte) 1 : 0;
+                      teal[i] = (r < 110 && g > 165 && g < 220 && b > 170 && b < 235 && b - r > 70) ? (byte) 1 : 0;
+                  }
+                  final List<Target> out = new ArrayList<>();
+
+                  // ---- FIRE: warning triangle ----
+                  dilate(yel, dil, w, h, Math.max(1, Math.round(4 * s)), hud);
+                  components(dil, yel, w, h, hud, Math.round(400 * s * s), (x0, y0, x1, y1, orig) -> {
+                      int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+                      if (bw < 55 * s || bw > 110 * s || bh < 45 * s || bh > 100 * s) return;
+                      float fill = orig / (float) (bw * bh);
+                      if (fill < 0.18f || fill > 0.40f) return;
+                      // the "!" : dark pixels in the central column
+                      int cx0 = x0 + (int) (bw * .42f), cx1 = x0 + (int) (bw * .58f);
+                      int cy0 = y0 + (int) (bh * .25f), cy1 = y0 + (int) (bh * .80f);
+                      int dark = 0, tot = 0;
+                      for (int y = cy0; y < cy1; y++) for (int x = cx0; x < cx1; x++) {
+                          int c = p[y * w + x];
+                          int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                          tot++;
+                          if (r < 110 && g < 110 && b < 120) dark++;
+                      }
+                      if (tot == 0 || dark / (float) tot < 0.35f) return;
+                      float cx = x0 + bw / 2f;
+                      float cy = Math.min(h - 2, y0 + 2.0f * bh);   // flame centre (measured from the video)
+                      // confirm there really is an orange flame there (rejects the splash/explosion burst)
+                      int fx0 = Math.max(0, (int) (cx - 0.5f * bw)), fx1 = Math.min(w, (int) (cx + 0.5f * bw));
+                      int fy0 = Math.max(hud, (int) (cy - 0.5f * bw)), fy1 = Math.min(h, (int) (cy + 0.5f * bw));
+                      int flame = 0;
+                      for (int y = fy0; y < fy1; y++) for (int x = fx0; x < fx1; x++) {
+                          int c = p[y * w + x];
+                          int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                          if (r > 220 && g > 90 && g < 200 && b < 80) flame++;
+                      }
+                      if (flame < 250 * s * s) return;
+                      out.add(new Target(false, cx, cy, bw));
+                  });
+
+                  // ---- CAT: paw badge (+ orange cat to its left) ----
+                  dilate(teal, dil, w, h, Math.max(1, Math.round(2 * s)), hud);
+                  components(dil, teal, w, h, hud, Math.round(200 * s * s), (x0, y0, x1, y1, orig) -> {
+                      int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+                      if (bw < 45 * s || bw > 110 * s || bh < 45 * s || bh > 110 * s) return;
+                      float ar = bw / (float) bh;
+                      if (ar < 0.8f || ar > 1.25f) return;
+                      int ix0 = x0 + bw / 4, ix1 = x0 + 3 * bw / 4, iy0 = y0 + bh / 4, iy1 = y0 + 3 * bh / 4;
+                      int navy = 0, tot = 0;
+                      for (int y = iy0; y < iy1; y++) for (int x = ix0; x < ix1; x++) {
+                          int c = p[y * w + x];
+                          int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                          tot++;
+                          if (r < 100 && g < 100 && b < 130 && b > r + 8) navy++;
+                      }
+                      if (tot == 0 || navy / (float) tot < 0.08f) return;
+                      float px = x0 + bw / 2f, py = y0 + bh / 2f;
+                      // orange cat body to the left of the badge
+                      int rx0 = Math.max(0, (int) (px - 2.6f * bw)), rx1 = Math.min(w, (int) (px + 0.3f * bw));
+                      int ry0 = Math.max(hud, (int) (py - 2.0f * bh)), ry1 = Math.min(h, (int) (py + 0.8f * bh));
+                      long sx = 0, sy = 0; int cnt = 0;
+                      for (int y = ry0; y < ry1; y++) for (int x = rx0; x < rx1; x++) {
+                          int c = p[y * w + x];
+                          int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                          if (r > 215 && g > 95 && g < 170 && b < 80) { sx += x; sy += y; cnt++; }
+                      }
+                      // badge without an orange cat next to it = cat already rescued/gone -> not a target
+                      if (cnt > 350 * s * s) out.add(new Target(true, sx / (float) cnt, sy / (float) cnt, bw));
+                  });
+                  return out;
+              }
+
+              /** Separable box dilation with the given radius (rows above y0 stay empty). */
+              private void dilate(byte[] src, byte[] dst, int w, int h, int r, int y0) {
+                  for (int y = y0; y < h; y++) {
+                      int base = y * w;
+                      prefix[0] = 0;
+                      for (int x = 0; x < w; x++) prefix[x + 1] = prefix[x] + src[base + x];
+                      for (int x = 0; x < w; x++) {
+                          int a = Math.max(0, x - r), b = Math.min(w, x + r + 1);
+                          tmp[base + x] = (prefix[b] - prefix[a]) > 0 ? (byte) 1 : 0;
+                      }
+                  }
+                  for (int i = 0; i < y0 * w; i++) dst[i] = 0;
+                  for (int x = 0; x < w; x++) {
+                      prefix[0] = 0;
+                      for (int y = y0; y < h; y++) prefix[y - y0 + 1] = prefix[y - y0] + tmp[y * w + x];
+                      int len = h - y0;
+                      for (int y = y0; y < h; y++) {
+                          int yy = y - y0;
+                          int a = Math.max(0, yy - r), b = Math.min(len, yy + r + 1);
+                          dst[y * w + x] = (prefix[b] - prefix[a]) > 0 ? (byte) 1 : 0;
+                      }
+                  }
+              }
+
+              /** 4-connected components of mask==1; reports bbox and how many ORIGINAL pixels fall inside. */
+              private void components(byte[] mask, byte[] orig, int w, int h, int y0, int minArea, Comp cb) {
+                  for (int start = y0 * w; start < w * h; start++) {
+                      if (mask[start] != 1) continue;
+                      int sp = 0, area = 0, origCount = 0;
+                      int minX = w, minY = h, maxX = -1, maxY = -1;
+                      stack[sp++] = start; mask[start] = 2;
+                      while (sp > 0) {
+                          int idx = stack[--sp];
+                          int x = idx % w, y = idx / w;
+                          area++;
+                          if (orig[idx] == 1) origCount++;
+                          if (x < minX) minX = x; if (x > maxX) maxX = x;
+                          if (y < minY) minY = y; if (y > maxY) maxY = y;
+                          if (x > 0 && mask[idx - 1] == 1) { mask[idx - 1] = 2; stack[sp++] = idx - 1; }
+                          if (x < w - 1 && mask[idx + 1] == 1) { mask[idx + 1] = 2; stack[sp++] = idx + 1; }
+                          if (y > y0 && mask[idx - w] == 1) { mask[idx - w] = 2; stack[sp++] = idx - w; }
+                          if (y < h - 1 && mask[idx + w] == 1) { mask[idx + w] = 2; stack[sp++] = idx + w; }
+                      }
+                      if (area >= minArea) cb.on(minX, minY, maxX, maxY, origCount);
+                  }
+              }
+          }
+          FIREBOT_EOF
+          mkdir -p app/src/main/java/com/firebot/rescue
+          cat > app/src/main/java/com/firebot/rescue/BotAccessibilityService.java <<'FIREBOT_EOF'
+          package com.firebot.rescue;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.graphics.Path;
+          import android.view.accessibility.AccessibilityEvent;
+
+          /** Only used to perform the touch gestures requested by CaptureService. */
+          public class BotAccessibilityService extends AccessibilityService {
+
+              private static volatile BotAccessibilityService instance;
+
+              public static boolean isRunning() { return instance != null; }
+
+              /** Swipe from (x1,y1) to (x2,y2). Returns false if the gesture was not accepted. */
+              public static boolean swipe(float x1, float y1, float x2, float y2, long durationMs,
+                                          GestureResultCallback cb) {
+                  BotAccessibilityService s = instance;
+                  if (s == null) return false;
+                  Path path = new Path();
+                  path.moveTo(x1, y1);
+                  path.lineTo(x2, y2);
+                  return s.send(path, durationMs, cb);
+              }
+
+              /** Short tap at (x,y). */
+              public static boolean tap(float x, float y, GestureResultCallback cb) {
+                  BotAccessibilityService s = instance;
+                  if (s == null) return false;
+                  Path path = new Path();
+                  path.moveTo(x, y);
+                  return s.send(path, 60, cb);
+              }
+
+              private boolean send(Path path, long durationMs, GestureResultCallback cb) {
+                  GestureDescription.StrokeDescription stroke =
+                          new GestureDescription.StrokeDescription(path, 0, Math.max(1, durationMs));
+                  GestureDescription g = new GestureDescription.Builder().addStroke(stroke).build();
+                  return dispatchGesture(g, cb, null);
+              }
+
+              @Override protected void onServiceConnected() { instance = this; }
+              @Override public boolean onUnbind(android.content.Intent intent) { instance = null; return super.onUnbind(intent); }
+              @Override public void onDestroy() { instance = null; super.onDestroy(); }
+              @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
+              @Override public void onInterrupt() { }
+          }
+          FIREBOT_EOF
+          mkdir -p app/src/main/java/com/firebot/rescue
+          cat > app/src/main/java/com/firebot/rescue/CaptureService.java <<'FIREBOT_EOF'
+          package com.firebot.rescue;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.PixelFormat;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.IBinder;
+          import android.os.SystemClock;
+          import android.util.DisplayMetrics;
+          import android.view.WindowManager;
+
+          import java.nio.ByteBuffer;
+          import java.util.List;
+          import java.util.Locale;
+
+          /**
+           * Captures the screen (640 px wide), finds fire/cat targets, and fires the hose.
+           * Hose geometry and timing values below were measured from the supplied screen recording.
+           */
+          public class CaptureService extends Service {
+
+              public static final String ACTION_STOP = "com.firebot.rescue.STOP";
+              public static volatile String status = "متوقف";
+              public static volatile boolean running = false;
+
+              // ---- Tunables (see README) ----
+              static final int CAP_W = 640;
+              static final float HOSE_X = 0.13f, HOSE_Y = 0.885f;   // firefighter position (fraction of screen)
+              static final long PROCESS_INTERVAL_MS = 110;
+              static final long COOLDOWN_MS = 1100;                 // minimum gap between shots
+              static final long SWIPE_MS = 220;
+              static final long LEAD_MS = 350;                      // processing + gesture latency to compensate
+
+              private MediaProjection projection;
+              private VirtualDisplay display;
+              private ImageReader reader;
+              private HandlerThread thread;
+              private Handler handler;
+              private final Detector detector = new Detector();
+
+              private int screenW, screenH, capH;
+              private int[] pixels;
+              private byte[] rowBuf;
+              private boolean dryRun;
+              private int mode;                    // 0 = swipe from hose to target, 1 = tap target
+
+              private long lastProcess, nextShotAt;
+              private float prevX = -1, prevY = -1;
+              private long prevT;
+              private float velX;                  // px/s in capture space (world scroll speed)
+              private int stableCount;
+              private int shots;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+                      stopEverything();
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  startInForeground();               // must always be called after startForegroundService()
+                  if (running) return START_NOT_STICKY;
+                  int code = intent.getIntExtra("code", 0);
+                  Intent data = intent.getParcelableExtra("data");
+                  dryRun = intent.getBooleanExtra("dry", false);
+                  mode = intent.getIntExtra("mode", 0);
+                  if (data == null) { status = "خطا: مجوز ضبط صفحه دریافت نشد"; stopSelf(); return START_NOT_STICKY; }
+                  try {
+                      startCapture(code, data);
+                      running = true;
+                      status = "در حال اجرا";
+                  } catch (Exception e) {
+                      status = "خطا در شروع: " + e.getMessage();
+                      stopEverything();
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void startInForeground() {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  NotificationChannel ch = new NotificationChannel("firebot", "FireBot", NotificationManager.IMPORTANCE_LOW);
+                  nm.createNotificationChannel(ch);
+                  Intent stop = new Intent(this, CaptureService.class).setAction(ACTION_STOP);
+                  PendingIntent pi = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this, "firebot")
+                          .setContentTitle("FireBot فعال است")
+                          .setContentText("برای توقف اضطراری اینجا را بزنید")
+                          .setSmallIcon(android.R.drawable.ic_media_pause)
+                          .setContentIntent(pi)
+                          .setOngoing(true)
+                          .build();
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                  } else {
+                      startForeground(1, n);
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void startCapture(int code, Intent data) {
+                  WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                  DisplayMetrics dm = new DisplayMetrics();
+                  wm.getDefaultDisplay().getRealMetrics(dm);
+                  screenW = dm.widthPixels; screenH = dm.heightPixels;
+                  capH = Math.round(CAP_W * (float) screenH / screenW);
+                  pixels = new int[CAP_W * capH];
+
+                  thread = new HandlerThread("firebot-capture");
+                  thread.start();
+                  handler = new Handler(thread.getLooper());
+
+                  MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                  projection = mpm.getMediaProjection(code, data);
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override public void onStop() { stopEverything(); stopSelf(); }
+                  }, handler);
+
+                  reader = ImageReader.newInstance(CAP_W, capH, PixelFormat.RGBA_8888, 2);
+                  display = projection.createVirtualDisplay("firebot", CAP_W, capH, dm.densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
+                  reader.setOnImageAvailableListener(r -> onFrame(r), handler);
+              }
+
+              private void onFrame(ImageReader r) {
+                  Image img = null;
+                  try {
+                      img = r.acquireLatestImage();
+                      if (img == null) return;
+                      long now = SystemClock.uptimeMillis();
+                      if (now - lastProcess < PROCESS_INTERVAL_MS) return;
+                      lastProcess = now;
+
+                      Image.Plane pl = img.getPlanes()[0];
+                      ByteBuffer bb = pl.getBuffer();
+                      int rs = pl.getRowStride(), ps = pl.getPixelStride();
+                      if (rowBuf == null || rowBuf.length < rs) rowBuf = new byte[rs];
+                      for (int y = 0; y < capH; y++) {
+                          int pos = y * rs;
+                          if (pos >= bb.limit()) break;
+                          bb.position(pos);
+                          int len = Math.min(rs, bb.remaining());
+                          bb.get(rowBuf, 0, len);
+                          int base = y * CAP_W;
+                          for (int x = 0; x < CAP_W; x++) {
+                              int i = x * ps;
+                              if (i + 2 >= len) break;
+                              pixels[base + x] = 0xFF000000 | ((rowBuf[i] & 255) << 16)
+                                      | ((rowBuf[i + 1] & 255) << 8) | (rowBuf[i + 2] & 255);
+                          }
+                      }
+                      process(detector.detect(pixels, CAP_W, capH), now);
+                  } catch (Throwable t) {
+                      status = "خطا در پردازش: " + t.getClass().getSimpleName();
+                  } finally {
+                      if (img != null) img.close();
+                  }
+              }
+
+              private void process(List<Detector.Target> targets, long now) {
+                  if (targets.isEmpty()) {
+                      prevX = -1; stableCount = 0;
+                      status = String.format(Locale.US, "هدفی دیده نشد | شلیک‌ها: %d", shots);
+                      return;
+                  }
+                  // Pick the target closest to the hose (it is the most urgent one).
+                  Detector.Target best = null; double bd = 1e18;
+                  for (Detector.Target t : targets) {
+                      double dx = t.x - HOSE_X * CAP_W, dy = t.y - HOSE_Y * capH;
+                      double d = dx * dx + dy * dy;
+                      if (d < bd) { bd = d; best = t; }
+                  }
+                  // Track it across frames to estimate the scroll speed.
+                  if (prevX >= 0 && Math.abs(best.x - prevX) < 60 && Math.abs(best.y - prevY) < 25 && now > prevT) {
+                      float v = (best.x - prevX) * 1000f / (now - prevT);
+                      velX = 0.6f * velX + 0.4f * Math.max(-400f, Math.min(400f, v));
+                      stableCount++;
+                  } else {
+                      stableCount = 0;
+                  }
+                  prevX = best.x; prevY = best.y; prevT = now;
+
+                  String kind = best.cat ? "گربه" : "آتش";
+                  status = String.format(Locale.US, "%s در (%.0f, %.0f) | سرعت %.0f | شلیک‌ها: %d%s",
+                          kind, best.x, best.y, velX, shots, dryRun ? " | پیش‌نمایش" : "");
+                  if (dryRun || stableCount < 1 || now < nextShotAt) return;
+
+                  float tx = best.x + velX * (LEAD_MS / 1000f);
+                  float ty = best.y;
+                  float sx = tx * screenW / CAP_W, sy = ty * screenW / CAP_W;   // uniform scale
+                  sx = Math.max(2, Math.min(screenW - 2, sx));
+                  sy = Math.max(2, Math.min(screenH - 2, sy));
+
+                  AccessibilityService.GestureResultCallback cb = new AccessibilityService.GestureResultCallback() {
+                      @Override public void onCompleted(android.accessibilityservice.GestureDescription g) {
+                          nextShotAt = SystemClock.uptimeMillis() + COOLDOWN_MS;
+                      }
+                      @Override public void onCancelled(android.accessibilityservice.GestureDescription g) {
+                          nextShotAt = SystemClock.uptimeMillis() + COOLDOWN_MS;
+                      }
+                  };
+                  boolean ok;
+                  if (mode == 1) {
+                      ok = BotAccessibilityService.tap(sx, sy, cb);
+                  } else {
+                      ok = BotAccessibilityService.swipe(HOSE_X * screenW, HOSE_Y * screenH, sx, sy, SWIPE_MS, cb);
+                  }
+                  if (ok) {
+                      shots++;
+                      nextShotAt = now + 5000;     // until the gesture callback re-arms the cooldown
+                  } else {
+                      status = "سرویس دسترسی (Accessibility) فعال نیست";
+                      nextShotAt = now + 1500;
+                  }
+              }
+
+              private void stopEverything() {
+                  running = false;
+                  try { if (display != null) display.release(); } catch (Exception ignored) { }
+                  try { if (reader != null) reader.close(); } catch (Exception ignored) { }
+                  try { if (projection != null) projection.stop(); } catch (Exception ignored) { }
+                  try { if (thread != null) thread.quitSafely(); } catch (Exception ignored) { }
+                  display = null; reader = null; projection = null; thread = null;
+                  status = "متوقف";
+              }
+
+              @Override public void onDestroy() { stopEverything(); super.onDestroy(); }
+          }
+          FIREBOT_EOF
+          mkdir -p app/src/main/java/com/firebot/rescue
+          cat > app/src/main/java/com/firebot/rescue/MainActivity.java <<'FIREBOT_EOF'
+          package com.firebot.rescue;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              private static final int REQ_PROJECTION = 1001;
+              private TextView statusView, accView;
+              private CheckBox dryRun;
+              private RadioButton modeSwipe, modeTap;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+
+              private final Runnable refresh = new Runnable() {
+                  @Override public void run() {
+                      statusView.setText("وضعیت: " + CaptureService.status);
+                      accView.setText("سرویس دسترسی: " + (BotAccessibilityService.isRunning() ? "فعال ✅" : "غیرفعال ❌"));
+                      ui.postDelayed(this, 500);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  }
+                  int pad = (int) (16 * getResources().getDisplayMetrics().density);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+                  TextView title = new TextView(this);
+                  title.setText("FireBot — شلنگ به دست");
+                  title.setTextSize(22);
+                  title.setGravity(Gravity.CENTER);
+                  root.addView(title);
+
+                  TextView help = new TextView(this);
+                  help.setText("۱) سرویس دسترسی را روشن کنید.\n۲) بازی را باز کنید و بعد از شروع ربات به بازی برگردید.\n"
+                          + "۳) توقف اضطراری: دکمه توقف یا نوتیفیکیشن FireBot.");
+                  help.setPadding(0, pad, 0, pad);
+                  root.addView(help);
+
+                  accView = new TextView(this);
+                  root.addView(accView);
+
+                  Button acc = new Button(this);
+                  acc.setText("۱) باز کردن تنظیمات دسترسی");
+                  acc.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  root.addView(acc);
+
+                  dryRun = new CheckBox(this);
+                  dryRun.setText("حالت پیش‌نمایش (فقط تشخیص، بدون شلیک)");
+                  root.addView(dryRun);
+
+                  RadioGroup rg = new RadioGroup(this);
+                  modeSwipe = new RadioButton(this);
+                  modeSwipe.setText("روش شلیک: کشیدن از شلنگ تا هدف");
+                  modeSwipe.setId(View.generateViewId());
+                  modeTap = new RadioButton(this);
+                  modeTap.setText("روش شلیک: ضربه روی هدف");
+                  modeTap.setId(View.generateViewId());
+                  rg.addView(modeSwipe);
+                  rg.addView(modeTap);
+                  modeSwipe.setChecked(true);
+                  root.addView(rg);
+
+                  Button start = new Button(this);
+                  start.setText("۲) شروع ربات");
+                  start.setOnClickListener(v -> {
+                      MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      startActivityForResult(m.createScreenCaptureIntent(), REQ_PROJECTION);
+                  });
+                  root.addView(start);
+
+                  Button stop = new Button(this);
+                  stop.setText("توقف");
+                  stop.setOnClickListener(v ->
+                          startService(new Intent(this, CaptureService.class).setAction(CaptureService.ACTION_STOP)));
+                  root.addView(stop);
+
+                  statusView = new TextView(this);
+                  statusView.setPadding(0, pad, 0, 0);
+                  root.addView(statusView);
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req == REQ_PROJECTION && res == RESULT_OK && data != null) {
+                      Intent i = new Intent(this, CaptureService.class);
+                      i.putExtra("code", res);
+                      i.putExtra("data", data);
+                      i.putExtra("dry", dryRun.isChecked());
+                      i.putExtra("mode", modeTap.isChecked() ? 1 : 0);
+                      startForegroundService(i);
+                  }
+              }
+
+              @Override protected void onResume() { super.onResume(); ui.post(refresh); }
+              @Override protected void onPause() { super.onPause(); ui.removeCallbacks(refresh); }
+          }
+          FIREBOT_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FireBot-debug-APK
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
